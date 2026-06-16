@@ -1,0 +1,6 @@
+.idea/
+report-*.html
+summary-*.json
+scripts-configmap.yaml
+__pycache__/
+*.pyc
