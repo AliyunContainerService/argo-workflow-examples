@@ -1,0 +1,198 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: embodied-eval-
+  # namespace intentionally omitted: argo submit -n <NS> overrides
+spec:
+  entrypoint: main
+  serviceAccountName: default
+  ttlStrategy:
+    secondsAfterCompletion: 1800
+  podGC:
+    strategy: OnWorkflowSuccess
+  activeDeadlineSeconds: 7200
+
+  # ---------------- Tunables ----------------
+  arguments:
+    parameters:
+    - name: num-tasks
+      value: "10"          # bump to 100/1000 to scale out
+    - name: episodes
+      value: "8"           # episodes per task
+    - name: policy-name
+      value: "openvla-7b"  # openvla-7b | rt-2-x | diffusion-pi | octo-base
+    - name: parallelism
+      value: "10"          # max in-flight pods
+    - name: image
+      value: "mirrors-ssl.aliyuncs.com/library/python:3.11-slim"
+
+  # Workflow-level parallelism cap (extra safety in addition to template-level).
+  parallelism: 1000
+
+  # The aggregated HTML report is exposed via the main template outputs.
+  # Retrieve via Argo UI or:
+  #   argo artifact get <wf-name>/main report -n default
+
+  templates:
+
+  # =========================================================================
+  - name: main
+    inputs:
+      parameters:
+      - {name: num-tasks}
+      - {name: episodes}
+      - {name: policy-name}
+      - {name: parallelism}
+      - {name: image}
+    outputs:
+      artifacts:
+      - name: report
+        from: "{{tasks.aggregate.outputs.artifacts.report}}"
+      - name: summary
+        from: "{{tasks.aggregate.outputs.artifacts.summary}}"
+    dag:
+      tasks:
+      - name: prepare
+        template: prepare
+        arguments:
+          parameters:
+          - {name: num-tasks,   value: "{{inputs.parameters.num-tasks}}"}
+          - {name: policy-name, value: "{{inputs.parameters.policy-name}}"}
+
+      - name: evaluate
+        dependencies: [prepare]
+        template: evaluator
+        arguments:
+          parameters:
+          - {name: idx,         value: "{{item}}"}
+          - {name: episodes,    value: "{{inputs.parameters.episodes}}"}
+          - {name: policy-name, value: "{{inputs.parameters.policy-name}}"}
+          - {name: image,       value: "{{inputs.parameters.image}}"}
+        withSequence:
+          count: "{{inputs.parameters.num-tasks}}"
+
+      - name: aggregate
+        dependencies: [evaluate]
+        template: aggregator
+        arguments:
+          parameters:
+          - name: summaries
+            value: "{{tasks.evaluate.outputs.parameters.summary}}"
+          - name: policy-name
+            value: "{{inputs.parameters.policy-name}}"
+          - name: image
+            value: "{{inputs.parameters.image}}"
+
+  # =========================================================================
+  - name: prepare
+    inputs:
+      parameters:
+      - {name: num-tasks}
+      - {name: policy-name}
+    container:
+      image: mirrors-ssl.aliyuncs.com/alpine:latest
+      command: [sh, -c]
+      args:
+      - |
+        echo "==============================================="
+        echo " 🤖 VLA Embodied-Eval"
+        echo "  policy   : {{inputs.parameters.policy-name}}"
+        echo "  num_tasks: {{inputs.parameters.num-tasks}}"
+        echo "==============================================="
+
+  # =========================================================================
+  # Per-task evaluator: simulates a VLA policy rollout for one task.
+  # Outputs a small JSON summary that Argo aggregates across the fan-out.
+  - name: evaluator
+    inputs:
+      parameters:
+      - {name: idx}
+      - {name: episodes}
+      - {name: policy-name}
+      - {name: image}
+    outputs:
+      parameters:
+      - name: summary
+        valueFrom:
+          path: /tmp/result.json
+    container:
+      image: "{{inputs.parameters.image}}"
+      command: [python3, /scripts/evaluator.py]
+      env:
+      - {name: TASK_INDEX,  value: "{{inputs.parameters.idx}}"}
+      - {name: EPISODES,    value: "{{inputs.parameters.episodes}}"}
+      - {name: POLICY_NAME, value: "{{inputs.parameters.policy-name}}"}
+      - {name: OUT_DIR,     value: "/tmp/results"}
+      resources:
+        requests: {cpu: "100m", memory: "128Mi"}
+        limits:   {cpu: "500m", memory: "256Mi"}
+      volumeMounts:
+      - {name: scripts, mountPath: /scripts}
+    volumes:
+    - name: scripts
+      configMap:
+        name: embodied-eval-scripts
+        defaultMode: 0755
+
+  # =========================================================================
+  # Aggregator: feeds the JSON array of summaries into aggregator.py and
+  # produces report.html + summary.json. Both are emitted as output artifacts.
+  - name: aggregator
+    inputs:
+      parameters:
+      - {name: summaries}
+      - {name: policy-name}
+      - {name: image}
+    outputs:
+      artifacts:
+      - name: report
+        path: /tmp/results/report/report.html
+        archive:
+          none: {}
+      - name: summary
+        path: /tmp/results/report/summary.json
+        archive:
+          none: {}
+    container:
+      image: "{{inputs.parameters.image}}"
+      command: [sh, -c]
+      args:
+      - |
+        set -euo pipefail
+        mkdir -p /tmp/results
+        # Argo aggregation gives us a JSON array of objects -> split into files.
+        python3 - <<'PY'
+        import json, os
+        arr = json.loads(os.environ["SUMMARIES"])
+        os.makedirs("/tmp/results", exist_ok=True)
+        for i, rec in enumerate(arr):
+            # rec has: task_index, task_family, scene, episodes, successes,
+            # success_rate, avg_steps, avg_smoothness, avg_final_distance
+            rec.setdefault("policy", os.environ["POLICY_NAME"])
+            rec.setdefault("instruction", "")
+            rec.setdefault("wall_seconds", 0)
+            rec.setdefault("host", "")
+            rec.setdefault("timestamp", "")
+            rec.setdefault("episodes_detail", [])
+            with open(f"/tmp/results/result-{rec['task_index']:06d}.json", "w") as f:
+                json.dump(rec, f)
+        print(f"[agg] materialised {len(arr)} per-task records")
+        PY
+        export RESULTS_DIR=/tmp/results
+        export REPORT_DIR=/tmp/results/report
+        python3 /scripts/aggregator.py
+        echo "----- summary -----"
+        cat /tmp/results/report/summary.json
+      env:
+      - {name: SUMMARIES,   value: "{{inputs.parameters.summaries}}"}
+      - {name: POLICY_NAME, value: "{{inputs.parameters.policy-name}}"}
+      resources:
+        requests: {cpu: "200m", memory: "256Mi"}
+        limits:   {cpu: "1",    memory: "512Mi"}
+      volumeMounts:
+      - {name: scripts, mountPath: /scripts}
+    volumes:
+    - name: scripts
+      configMap:
+        name: embodied-eval-scripts
+        defaultMode: 0755
